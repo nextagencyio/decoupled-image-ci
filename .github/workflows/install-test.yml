@@ -1,0 +1,67 @@
+name: Install test
+
+# Proves a composer.json/lock + codebase installs cleanly: a real
+# `drush site:install <profile>` against MariaDB 11 on PHP 8.5.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      install_profile:
+        type: string
+        default: dc_core
+      php_version:
+        type: string
+        default: '8.5'
+
+jobs:
+  install-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mariadb:
+        image: mariadb:11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: drupal
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+          extensions: mbstring, xml, gd, pdo_mysql, opcache, intl, zip, curl
+          ini-values: memory_limit=512M, max_execution_time=300
+          tools: composer:v2
+          coverage: none
+      - name: Composer install
+        run: |
+          composer config audit.block-insecure false
+          composer install --no-interaction --prefer-dist --no-dev
+      - name: Wait for MariaDB
+        run: |
+          for i in $(seq 1 30); do mysqladmin ping -h 127.0.0.1 -uroot -proot --silent && exit 0; sleep 2; done
+          echo "::error::mariadb never came up"; exit 1
+      - name: Site install (${{ inputs.install_profile }})
+        env:
+          PROFILE: ${{ inputs.install_profile }}
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" =~ ^[a-z0-9_]+$ ]] || { echo "::error::bad profile"; exit 1; }
+          rm -f web/sites/default/settings.php
+          ./vendor/bin/drush --root="$(pwd)/web" site:install "$PROFILE" \
+            --db-url=mysql://root:root@127.0.0.1:3306/drupal \
+            --site-name="CI Install Test" --account-name=admin --account-pass=admin \
+            --no-interaction --yes 2>&1 | sed -E '/DRUPAL_CLIENT_(ID|SECRET)=/d'
+      - name: Drush status sanity
+        run: |
+          set -euo pipefail
+          s=$(./vendor/bin/drush --root="$(pwd)/web" status --format=json | jq -r '.["db-status"] // ""')
+          [ "$s" = "Connected" ] || { echo "::error::db-status='$s'"; exit 1; }
+          echo "::notice::install test passed"

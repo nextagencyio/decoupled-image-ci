@@ -1,0 +1,109 @@
+name: Drupal security updates
+
+# Nightly: composer audit → update → install test → land the tested lock on
+# main → rebuild the source image. One run, GITHUB_TOKEN only (the push to
+# main from GITHUB_TOKEN wouldn't trigger the client's build workflow, so the
+# rebuild is chained here instead).
+on:
+  workflow_call:
+    inputs:
+      fly_app:
+        type: string
+        required: true
+      install_profile:
+        type: string
+        default: dc_core
+      dry_run:
+        type: boolean
+        default: false
+    secrets:
+      FLY_API_TOKEN:
+        required: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.stage.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          tools: composer:v2
+          coverage: none
+      - run: composer install --no-scripts --no-plugins --no-interaction --prefer-dist
+      - name: Scan for advisories
+        id: audit
+        run: |
+          composer audit --format=json --locked > /tmp/audit.json || true
+          n=$(jq '[.advisories | to_entries[] | .value[]] | length' /tmp/audit.json 2>/dev/null || echo 0)
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          echo "::notice::$n security advisor(ies)"
+          [ "$n" -gt 0 ] && jq -r '.advisories | to_entries[] | .value[] | "• \(.packageName) — \(.title) (\(.cve // "no CVE"))"' /tmp/audit.json | tee /tmp/summary.txt || true
+      - name: Apply updates and stage them
+        id: stage
+        if: steps.audit.outputs.count != '0' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          composer config audit.block-insecure false
+          composer update --with-all-dependencies --no-scripts --no-plugins --no-interaction --no-audit
+          composer config --unset audit.block-insecure
+          composer audit --format=json --locked > /tmp/after.json || true
+          left=$(jq '[.advisories | to_entries[] | .value[]] | length' /tmp/after.json 2>/dev/null || echo 0)
+          [ "$left" -gt 0 ] && echo "::warning::$left advisor(ies) remain after update — needs a manual fix"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B security-updates/automated
+          git add composer.json composer.lock
+          git commit -q -m "chore(deps): apply Drupal security updates" -m "$(cat /tmp/summary.txt 2>/dev/null)"
+          git push -f origin security-updates/automated
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  install-test:
+    needs: audit
+    if: needs.audit.outputs.sha != ''
+    uses: nextagencyio/decoupled-image-ci/.github/workflows/install-test.yml@main
+    with:
+      ref: ${{ needs.audit.outputs.sha }}
+      install_profile: ${{ inputs.install_profile }}
+
+  ship:
+    needs: [audit, install-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      shipped: ${{ steps.land.outputs.shipped }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Land the tested lock on main
+        id: land
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin security-updates/automated
+          git checkout "${{ needs.audit.outputs.sha }}" -- composer.json composer.lock
+          if git diff --cached --quiet; then echo "main already has this lock"; exit 0; fi
+          git commit -q -m "chore(deps): apply Drupal security updates" -m "Install-tested at ${{ needs.audit.outputs.sha }}."
+          git push origin HEAD:main
+          git push origin --delete security-updates/automated || true
+          echo "shipped=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  rebuild:
+    needs: ship
+    if: needs.ship.outputs.shipped != ''
+    uses: nextagencyio/decoupled-image-ci/.github/workflows/build.yml@main
+    with:
+      fly_app: ${{ inputs.fly_app }}
+      ref: ${{ needs.ship.outputs.shipped }}
+      no_cache: true
+    secrets:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

@@ -1,0 +1,64 @@
+name: PHP runtime refresh
+
+# Rebuild the client's source image when the FrankenPHP base ships a new PHP,
+# a newer base build (Debian/openssl/Caddy), when the live image is 7+ days
+# old (apt updates), or when forced. Mirrors decoupled-project's own job.
+on:
+  workflow_call:
+    inputs:
+      fly_app:
+        type: string
+        required: true
+      base:
+        type: string
+        default: dunglas/frankenphp:1-php8.5
+      force:
+        type: boolean
+        default: false
+    secrets:
+      FLY_API_TOKEN:
+        required: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      rebuild: ${{ steps.cmp.outputs.rebuild }}
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      APP: ${{ inputs.fly_app }}
+      BASE: ${{ inputs.base }}
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - id: cmp
+        run: |
+          set -euo pipefail
+          TAG=$(flyctl image show -a "$APP" 2>/dev/null | awk 'NR==3 {print $7}' || true)
+          if [ -z "$TAG" ]; then echo "::notice::$APP has no image yet — building"; echo "rebuild=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          docker pull -q "$BASE" >/dev/null
+          UP_PHP=$(docker run --rm --entrypoint php "$BASE" -r 'echo PHP_VERSION;')
+          UP_CREATED=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.created"}}' "$BASE")
+          flyctl auth docker
+          LIVE="registry.fly.io/$APP:$TAG"
+          docker pull -q "$LIVE" >/dev/null
+          LIVE_PHP=$(docker run --rm --entrypoint php "$LIVE" -r 'echo PHP_VERSION;')
+          LIVE_BASE=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.created"}}' "$LIVE")
+          AGE_D=$(( ( $(date +%s) - $(date -d "$(docker image inspect -f '{{.Created}}' "$LIVE")" +%s) ) / 86400 ))
+          echo "::notice::PHP upstream $UP_PHP / live $LIVE_PHP · base $UP_CREATED / live's base $LIVE_BASE · ${AGE_D}d old"
+          WHY=""
+          [ "$UP_PHP" != "$LIVE_PHP" ] && WHY="$WHY php"
+          [ -n "$UP_CREATED" ] && [ "$UP_CREATED" \> "$LIVE_BASE" ] && WHY="$WHY base"
+          [ "$AGE_D" -ge 7 ] && WHY="$WHY weekly"
+          [ "${{ inputs.force }}" = "true" ] && WHY="$WHY force"
+          if [ -n "$WHY" ]; then echo "::notice::rebuilding:$WHY"; echo "rebuild=true" >> "$GITHUB_OUTPUT"; fi
+
+  rebuild:
+    needs: compare
+    if: needs.compare.outputs.rebuild == 'true'
+    uses: nextagencyio/decoupled-image-ci/.github/workflows/build.yml@main
+    with:
+      fly_app: ${{ inputs.fly_app }}
+      no_cache: true
+    secrets:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}

@@ -1,0 +1,53 @@
+name: Build source image
+
+# Build the client's Dockerfile on Fly's remote builder and deploy it to the
+# client's img-* source app. Tenants pick it up from decoupled-dashboard's
+# fly-fleet-deploy (matched by image repository).
+on:
+  workflow_call:
+    inputs:
+      fly_app:
+        type: string
+        required: true
+      no_cache:
+        description: Re-pull the floating FROM instead of using cached layers
+        type: boolean
+        default: false
+      ref:
+        description: Commit to build (default = the triggering commit)
+        type: string
+        default: ''
+    secrets:
+      FLY_API_TOKEN:
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: build-${{ inputs.fly_app }}
+      cancel-in-progress: false
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+      APP: ${{ inputs.fly_app }}
+    steps:
+      - name: Validate app name
+        run: '[[ "$APP" =~ ^img-[a-z0-9-]+$ ]] || { echo "::error::fly_app must be img-*, got $APP"; exit 1; }'
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Deploy to the source app
+        run: |
+          set -euo pipefail
+          before=$(flyctl image show -a "$APP" 2>/dev/null | awk 'NR==3 {print $7}' || true)
+          # The source app only stores the image: the machine it creates is
+          # stopped right after (same as the built-in source apps).
+          flyctl deploy -a "$APP" --remote-only --ha=false \
+            ${{ inputs.no_cache && '--no-cache' || '' }} --wait-timeout 600
+          after=$(flyctl image show -a "$APP" | awk 'NR==3 {print $7}')
+          for m in $(flyctl machines list -a "$APP" --json | jq -r '.[] | select(.state=="started") | .id'); do
+            flyctl machine stop "$m" -a "$APP" >/dev/null || true
+          done
+          echo "::notice::$APP image ${before:-none} → $after"
