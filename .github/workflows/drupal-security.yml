@@ -59,6 +59,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B security-updates/automated
           git add composer.json composer.lock
+          # Every open advisory can be out of reach of the current constraints
+          # (no fixed release on the allowed major). Nothing to test or ship
+          # then, so stop here with the warning above instead of a red run.
+          if git diff --cached --quiet; then echo "::warning::no lock change — open advisories need a manual constraint change"; exit 0; fi
           git commit -q -m "chore(deps): apply Drupal security updates" -m "$(cat /tmp/summary.txt 2>/dev/null)"
           git push -f origin security-updates/automated
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
